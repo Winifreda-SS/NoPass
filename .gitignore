@@ -1,0 +1,13 @@
+# Datos personales: calificaciones, historial y bitácora de cada alumno
+log_Calificaciones/
+Exportaciones/
+*.json
+*.log
+
+# Ejecutables y compilación (el .exe se sube como Release, no al código)
+*.exe
+*.exe.part
+build/
+dist/
+__pycache__/
+*.pyc
