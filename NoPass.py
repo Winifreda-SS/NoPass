@@ -101,7 +101,7 @@ def barra_progreso(actual, total, tarea="Procesando", ancho=30):
 # ==================================================================
 # CONFIGURACIÓN COMPARTIDA (terminal y monitor en segundo plano)
 # ==================================================================
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 REPO_GITHUB = "Winifreda-SS/NoPass"   # de aquí se buscan las actualizaciones
 NOMBRE_EXE_ANTERIOR = "NoPass_anterior.exe"
 
@@ -132,14 +132,27 @@ async def abrir_navegador(p):
     return browser, page
 
 
+async def en_mantenimiento(page):
+    """AMBAR en mantenimiento manda todas sus rutas a "/" con una página fija: h2.titulo "Estamos en mantenimiento."
+    (responde 200 como si todo estuviera bien, por eso se revisa el texto)."""
+    try:
+        texto = await page.locator("body").inner_text(timeout=3000)
+    except Exception:
+        return False
+    return "en mantenimiento" in texto.lower()
+
+
 async def login_ambar(page, numero_control, contraseña, timeout_ms, progreso=None, esperas=15):
-    """Inicia sesión en AMBAR y regresa "ok", "credenciales" (AMBAR las rechazó) o "tiempo" (no respondió a tiempo)."""
+    """Inicia sesión en AMBAR y regresa "ok", "credenciales" (AMBAR las rechazó), "tiempo" (no respondió a tiempo)
+    o "mantenimiento" (AMBAR muestra su página de mantenimiento, no se manda ninguna credencial)."""
     def avisar(n, texto):
         if progreso:
             progreso(n, texto)
 
     avisar(1, "Conectando servidor AMBAR")
     await page.goto(URL_LOGIN, timeout=timeout_ms)
+    if await en_mantenimiento(page):
+        return "mantenimiento"
 
     avisar(2, "Inyectando credenciales")
     await page.locator("input").nth(0).fill(numero_control)
@@ -255,13 +268,13 @@ async def extraer_calificaciones(page, timeout_ms, pausa_ms, max_reintentos):
 
 async def leer_calificaciones_ambar(numero_control, contraseña, timeout_ms, pausa_ms, max_reintentos):
     """Una lectura completa e independiente: abre el navegador, entra, lee las notas y lo cierra.
-    Regresa (estado, datos) con estado "ok", "credenciales" o "red"."""
+    Regresa (estado, datos) con estado "ok", "credenciales", "mantenimiento" o "red"."""
     async with async_playwright() as p:
         browser, page = await abrir_navegador(p)
         try:
             resultado = await login_ambar(page, numero_control, contraseña, timeout_ms, esperas=40)
-            if resultado == "credenciales":
-                return "credenciales", None
+            if resultado in ("credenciales", "mantenimiento"):
+                return resultado, None
             if resultado != "ok":
                 return "red", None
 
@@ -799,6 +812,11 @@ async def panel_ambar(numero_control, contraseña, perfil):
                 print(f"\n\n{R}{B}[!] AMBAR rechazó el usuario o la contraseña.{W}")
                 pausa_enter("Presione ENTER para cerrar el panel...")
                 return
+            if resultado == "mantenimiento":
+                print(f"\n\n{Y}{B}[!] AMBAR está en mantenimiento, intente más tarde.{W}")
+                print(f"{C}    El monitor sigue de fondo y revisa solo cuando AMBAR regrese.{W}")
+                pausa_enter("Presione ENTER para cerrar el panel...")
+                return
             if resultado != "ok":
                 print(f"\n\n{R}{B}[!] AMBAR no respondió a tiempo, revise su internet o intente más tarde.{W}")
                 pausa_enter("Presione ENTER para cerrar el panel...")
@@ -975,6 +993,7 @@ class MotorMonitor(threading.Thread):
         self.ultima = None
         self.proxima = None
         self.ultimo_ok = True
+        self.mantenimiento = False
         self.detenido = False
         self.forzar = False
         self.despertar = threading.Event()
@@ -1045,6 +1064,17 @@ class MotorMonitor(threading.Thread):
     def revisar(self):
         self.cola.put(("revisando",))
         estado, nueva = self.leer()
+
+        # Mantenimiento no es falla: no se cuenta, no se reintenta a los 5 min y la copia se queda igual
+        estaba = self.mantenimiento
+        self.mantenimiento = estado == "mantenimiento"
+        if self.mantenimiento:
+            registrar("Revisión: AMBAR está en mantenimiento, se vuelve a intentar en la próxima revisión")
+            if not estaba:
+                self.cola.put(("mantenimiento",))
+            return True
+        if estaba:
+            registrar("AMBAR ya salió de mantenimiento")
 
         if estado == "credenciales":
             # Una vez se perdona (AMBAR a veces responde raro), a la segunda se detiene para no arriesgar bloqueos
@@ -1531,7 +1561,10 @@ class MonitorUI:
 
     def actualizar_horas(self):
         m = self.motor
-        falla = "" if m.ultimo_ok else "  (falló, reintento pronto)"
+        if m.mantenimiento:
+            falla = "  (AMBAR en mantenimiento)"
+        else:
+            falla = "" if m.ultimo_ok else "  (falló, reintento pronto)"
         self.lbl_ultima.config(text=f"Última revisión: {hora_corta(m.ultima)}{falla}")
         self.lbl_proxima.config(text=f"Próxima: {hora_corta(m.proxima)}")
 
@@ -1587,6 +1620,10 @@ class MonitorUI:
             self.mostrar_ultimo()
         elif tipo == "salir":
             self.salir()
+        elif tipo == "mantenimiento":
+            self.mostrar_aviso("AMBAR está en mantenimiento",
+                               [("Sin revisar por ahora", "Lo vuelvo a intentar en la próxima revisión, tus datos siguen guardados")],
+                               COLOR_AZUL, 12)
         elif tipo == "panel":
             if not self.terminado:
                 self.abrir_panel()
@@ -1811,6 +1848,12 @@ async def sesion_ambar():
 
         if resultado_login == "credenciales":
             print(f"\n\n{R}{B}[!] ACCESO DENEGADO: Usuario o contraseña incorrectos.{W}")
+            input(f"\n{Y}Presione ENTER para reintentar...{W}")
+            continue
+
+        if resultado_login == "mantenimiento":
+            print(f"\n\n{Y}{B}[!] AMBAR está en mantenimiento, no se puede iniciar sesión por ahora.{W}")
+            print(f"{C}    Intente más tarde, sus datos no se enviaron.{W}")
             input(f"\n{Y}Presione ENTER para reintentar...{W}")
             continue
 
